@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Sign in · Upright</title>
+<link rel="icon" href="/static/favicon.svg"><link rel="stylesheet" href="/static/style.css">
+<script src="/static/login.js" defer></script></head>
+<body class="entry"><main>
+<h1 class="brand cond"><span class="mark" aria-hidden="true"></span>Upright</h1>
+<form id="signin" class="access" method="post">
+<h2 class="cond">Sign in</h2>
+<div class="switch">
+<label><input name="role" type="radio" value="guest" checked>Guest</label>
+<label><input name="role" type="radio" value="owner">Owner</label>
+</div>
+<label id="guestName">Display name<input name="nickname" autocomplete="username" required maxlength="28" placeholder="Your name" pattern="[A-Za-z0-9_.\-]+"></label>
+<label><span id="passLabel">Guest password</span><input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
+<p id="error" role="alert" hidden></p>
+<button class="btn btn-rec">Sign in</button>
+<p class="hint">The owner can see signed-in sessions, recording activity and file requests.</p>
+</form></main></body></html>

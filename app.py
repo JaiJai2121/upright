@@ -5,7 +5,7 @@ Run:  python app.py   then open http://localhost:8000
 from __future__ import annotations
 
 import asyncio
-import base64
+from access import Access, Gate
 import collections
 import json
 import logging
@@ -28,8 +28,7 @@ try:
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import Request
     from starlette.responses import FileResponse, JSONResponse, Response
-    from starlette.routing import Mount, Route
-    from starlette.staticfiles import StaticFiles
+    from starlette.routing import Route
 
     import recorder
     import tiktok
@@ -48,7 +47,7 @@ def env_int(name: str, default: int) -> int:
 
 
 BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR = BASE_DIR
 HOST = os.getenv("HOST", "127.0.0.1").strip()
 PORT = env_int("PORT", 8000)
 RECORD_DIR = Path(os.getenv("RECORD_DIR", "recordings")).resolve()
@@ -61,6 +60,7 @@ DEBUG_DUMP = os.getenv("DEBUG_DUMP", "0") == "1"
 DEBUG_DIR = BASE_DIR / "debug"
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
+access = Access(RECORD_DIR, PASSWORD, HOST in LOOPBACK)
 PREVIEW_DIR = Path(tempfile.mkdtemp(prefix="upright-previews-"))
 BOOT = secrets.token_hex(4)  # lets the page notice a server restart
 
@@ -76,6 +76,7 @@ class Session:
     rec: recorder.Recording
     info: tiktok.LiveInfo
     choice: tiktok.Choice
+    actor: str = "System"
     stopping: bool = False
     task: asyncio.Task | None = None
     stop_task: asyncio.Task | None = None
@@ -197,6 +198,8 @@ async def finish(key: str, s: Session) -> None:
         except OSError:
             log.exception("couldn't write details next to %s", path)
 
+    access.log(s.actor, "Saved " + path.name if path else "No usable video for @" + rec.username)
+    access.version += 1
     active.pop(key, None)
     if rec.preview_path:
         rec.preview_path.unlink(missing_ok=True)
@@ -237,10 +240,10 @@ def list_library() -> list[dict]:
         return items
     busy = busy_paths()
     for user_dir in RECORD_DIR.iterdir():
-        if not user_dir.is_dir() or not tiktok.USERNAME_RE.match(user_dir.name):
+        if user_dir.is_symlink() or not user_dir.is_dir() or not tiktok.USERNAME_RE.match(user_dir.name):
             continue
         for f in user_dir.iterdir():
-            if f.suffix not in (".mp4", ".mkv") or f.resolve() in busy:
+            if f.is_symlink() or not f.is_file() or f.suffix not in (".mp4", ".mkv") or f.resolve() in busy:
                 continue
             try:
                 st = f.stat()
@@ -263,10 +266,10 @@ def list_library() -> list[dict]:
 
 def media_path(username: str, name: str) -> Path | None:
     """Resolve a file inside RECORD_DIR, or None if the request is anything else."""
-    if not tiktok.USERNAME_RE.match(username) or not MEDIA_RE.match(name):
+    if username in {".", ".."} or not tiktok.USERNAME_RE.fullmatch(username) or not MEDIA_RE.fullmatch(name):
         return None
     path = (RECORD_DIR / username / name).resolve()
-    if not path.is_relative_to(RECORD_DIR) or not path.is_file() or path in busy_paths():
+    if path != RECORD_DIR / username / name or not path.is_relative_to(RECORD_DIR) or not path.is_file() or path in busy_paths():
         return None
     return path
 
@@ -278,9 +281,23 @@ async def index(request: Request) -> Response:
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
+async def asset(request):
+    name = request.path_params["name"]
+    if name not in {"app.js", "style.css", "login.js", "favicon.svg"}:
+        return Response(status_code=404)
+    return FileResponse(STATIC_DIR / name)
+
+
+async def login_page(request):
+    return FileResponse(STATIC_DIR / "login.html")
+
+
 async def api_status(request: Request) -> Response:
     return JSONResponse({
         "boot": BOOT,
+        "version": access.version,
+        "who": request.state.user["label"],
+        "owner": request.state.user["owner"],
         "limit": MAX_CONCURRENT,
         "active": [session_json(s) for s in active.values()],
         "events": list(events),
@@ -291,6 +308,7 @@ async def api_check(request: Request) -> Response:
     """Look the user up and report what layouts their live offers, without recording."""
     guard(request)
     name = clean_name(await read_json(request))
+    access.log(request.state.user["label"], "Checked @" + name)
     try:
         info = await resolve(name)
     except tiktok.NotLive as e:
@@ -335,15 +353,20 @@ async def api_rec(request: Request) -> Response:
     if len(active) + len(starting) >= MAX_CONCURRENT:
         raise ApiError(429, f"Already recording {MAX_CONCURRENT} lives at once. Stop one to start another.")
 
+    actor = request.state.user["label"]
     starting.add(key)
     try:
         info = await resolve(name)
         choice = tiktok.choose(info.streams, LANDSCAPE_FALLBACK)
+        if not access.valid(request):
+            raise ApiError(401, "Sign in again.")
         rec = recorder.Recording(
             name, choice.stream, choice.crop, RECORD_DIR, MAX_RECORD_SECONDS,
             preview_path=PREVIEW_DIR / f"{key}.jpg",
         )
         await rec.start()
+    except ApiError:
+        raise
     except tiktok.NotLive as e:
         raise ApiError(404, str(e))
     except tiktok.NoPortraitStream as e:
@@ -356,7 +379,8 @@ async def api_rec(request: Request) -> Response:
     finally:
         starting.discard(key)
 
-    sess = Session(rec, info, choice)
+    sess = Session(rec, info, choice, actor=actor)
+    access.log(actor, "Started @" + name)
     active[key] = sess
     sess.task = asyncio.create_task(finish(key, sess))
     return JSONResponse(session_json(sess), status_code=201)
@@ -368,6 +392,7 @@ async def api_stop(request: Request) -> Response:
     if sess is None:
         raise ApiError(404, "That recording already finished.")
     if not sess.stopping:
+        access.log(request.state.user["label"], "Stopped @" + sess.rec.username)
         sess.stopping = True
         sess.stop_task = asyncio.create_task(sess.rec.stop())
     return JSONResponse({"ok": True}, status_code=202)
@@ -386,17 +411,32 @@ async def api_preview(request: Request) -> Response:
 
 
 async def api_library(request: Request) -> Response:
-    return JSONResponse({"items": list_library()})
+    hidden = access.archived()
+    items = []
+    for item in list_library():
+        archived = item["username"] + "/" + item["name"] in hidden
+        if archived and not request.state.user["owner"]:
+            continue
+        items.append({**item, "archived": archived})
+    disk = shutil.disk_usage(RECORD_DIR)
+    return JSONResponse({"items": items, "free": disk.free if request.state.user["owner"] else None})
 
 
-async def api_delete(request: Request) -> Response:
+async def archive(request):
     guard(request)
-    username, name = request.path_params["username"], request.path_params["name"]
-    path = media_path(username, name)
-    if path is None or path.suffix not in (".mp4", ".mkv"):
-        raise ApiError(404, "That recording is already gone.")
-    for p in (path, path.with_suffix(".json"), path.with_suffix(".jpg")):
-        p.unlink(missing_ok=True)
+    data = await read_json(request)
+    if not request.state.user["owner"] or not access.valid(request):
+        raise ApiError(403, "Owner access required.")
+    path = media_path(request.path_params["username"], request.path_params["name"])
+    if not path or path.suffix not in {".mp4",".mkv"} or type(data.get("archive")) is not bool:
+        raise ApiError(400, "Select an existing recording.")
+    item = path.relative_to(RECORD_DIR).as_posix()
+    if data["archive"]:
+        access.db.execute("INSERT OR IGNORE INTO archive VALUES (?,?)", (item, time.time()))
+    else:
+        access.db.execute("DELETE FROM archive WHERE item=?", (item,))
+    access.log(request.state.user["label"], ("Archived " if data["archive"] else "Restored ") + item)
+    access.version += 1
     return JSONResponse({"ok": True})
 
 
@@ -405,6 +445,17 @@ async def file_get(request: Request) -> Response:
     if path is None:
         return Response("Not found", status_code=404)
     download = request.query_params.get("download") == "1"
+    item = path.relative_to(RECORD_DIR).as_posix()
+    media = Path(item).with_suffix("").as_posix()
+    if not request.state.user["owner"] and (access.is_hidden(item) or
+            (path.suffix == ".jpg" and any(access.is_hidden(media + ext) for ext in (".mp4", ".mkv")))):
+        return Response(status_code=404)
+    if request.method == "GET" and path.suffix != ".jpg":
+        user = request.state.user
+        action = ("Requested download of " if download else "Opened ") + item
+        if user.get("_last_file") != action or time.time() - user.get("_at",0) > 60:
+            access.log(user["label"], action)
+            user.update(_last_file=action, _at=time.time())
     return FileResponse(
         path,
         media_type=MEDIA_TYPES.get(path.suffix),
@@ -415,6 +466,7 @@ async def file_get(request: Request) -> Response:
 
 @asynccontextmanager
 async def lifespan(app: Starlette):
+    access.open()
     yield
     # Ctrl+C: let ffmpeg finish each file properly so nothing is lost.
     sessions = list(active.values())
@@ -423,39 +475,20 @@ async def lifespan(app: Starlette):
     if tasks:
         await asyncio.wait(tasks, timeout=30)
     shutil.rmtree(PREVIEW_DIR, ignore_errors=True)
+    access.db.close()
+    access.db = None
+    access.sessions.clear()
 
 
-class BasicAuth:
-    """Optional single shared password (browser's own sign-in box; any user name works)."""
-
-    def __init__(self, app, password: str):
-        self.app = app
-        self.password = password.encode()
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or not self.password:
-            return await self.app(scope, receive, send)
-        auth = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
-        ok = False
-        if auth[:6].lower() == "basic ":
-            try:
-                given = base64.b64decode(auth[6:]).decode("utf-8").partition(":")[2].encode()
-                ok = secrets.compare_digest(given, self.password)
-            except Exception:
-                ok = False
-        if not ok:
-            resp = Response("Password required.", status_code=401,
-                            headers={"WWW-Authenticate": 'Basic realm="Upright", charset="UTF-8"'})
-            return await resp(scope, receive, send)
-        await self.app(scope, receive, send)
-
-
-def build_app() -> BasicAuth:
-    middleware = []
+def build_app():
+    # Only named assets are served from the project root.
+    middleware = [Middleware(Gate, access=access)]
     if HOST in LOOPBACK:  # blocks DNS-rebinding tricks against the local app
-        middleware.append(Middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"]))
+        middleware.insert(0, Middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"]))
     starlette_app = Starlette(
         routes=[
+            *access.routes(),
+            Route("/login", login_page),
             Route("/", index),
             Route("/api/status", api_status),
             Route("/api/check", api_check, methods=["POST"]),
@@ -463,15 +496,15 @@ def build_app() -> BasicAuth:
             Route("/api/stop/{username}", api_stop, methods=["POST"]),
             Route("/api/preview/{username}", api_preview),
             Route("/api/library", api_library),
-            Route("/api/library/{username}/{name}", api_delete, methods=["DELETE"]),
+            Route("/api/owner/archive/{username}/{name}", archive, methods=["POST"]),
             Route("/files/{username}/{name}", file_get),
-            Mount("/static", StaticFiles(directory=STATIC_DIR), name="static"),
+            Route("/static/{name}", asset),
         ],
         middleware=middleware,
         exception_handlers={ApiError: api_error_handler},
         lifespan=lifespan,
     )
-    return BasicAuth(starlette_app, PASSWORD)
+    return starlette_app
 
 
 app = build_app()
@@ -483,8 +516,8 @@ def main() -> None:
             sys.exit(f"{tool} was not found on PATH. Install ffmpeg first (https://ffmpeg.org/download.html).")
     if LANDSCAPE_FALLBACK not in ("skip", "crop"):
         sys.exit("LANDSCAPE_FALLBACK in .env must be 'skip' or 'crop'.")
-    if HOST not in LOOPBACK and not PASSWORD:
-        sys.exit("HOST makes this app reachable from other devices, so set APP_PASSWORD in .env first.")
+    if not PASSWORD:
+        sys.exit("Set APP_PASSWORD in .env first.")
     RECORD_DIR.mkdir(parents=True, exist_ok=True)
     shown = "localhost" if HOST in LOOPBACK else HOST
     print(f"\n  Upright is running. Open  http://{shown}:{PORT}\n  Press Ctrl+C to stop (active recordings are saved first).\n")

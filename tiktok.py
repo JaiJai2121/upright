@@ -92,7 +92,7 @@ def clean_username(raw: str) -> str:
     if m:
         name = m.group(1)
     name = name.lstrip("@")
-    if not USERNAME_RE.match(name):
+    if name in {".", ".."} or not USERNAME_RE.fullmatch(name):
         raise ValueError(
             "That doesn't look like a TikTok username (letters, numbers, "
             "'.' and '_', 2-24 characters)."

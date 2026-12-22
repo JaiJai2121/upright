@@ -194,3 +194,40 @@ dialog video { display: block; width: 100%; max-height: 80vh; background: #000; 
   .thumb { width: 48px; }
   .take-actions { grid-column: 1 / -1; justify-content: flex-start; }
 }
+.top,.userbar,.line{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.line{justify-content:space-between}
+.userbar,#storage,#liveCount,#people small,#history time{font-size:14px;color:var(--muted)}
+#liveCount{float:right;font-weight:500}
+.entry{min-height:100svh;display:grid;place-items:center;padding:28px 0}
+.entry main{width:min(100%,490px);padding-bottom:0}
+.entry .brand{margin:0 0 26px}
+.access{background:var(--raise);padding:clamp(18px,4vw,30px);border:1px solid var(--rule);display:grid;gap:18px}
+.access h2{font-size:32px;margin:0}
+.access label{display:grid;gap:6px;font-size:14px;font-weight:600}
+.access input:not([type=radio]){background:var(--bg);padding:12px;border:1px solid var(--rule);font-size:16px;color:var(--ink);min-width:0;width:100%}
+.access input:focus{outline:2px solid var(--lamp)}
+.switch{display:flex;gap:4px;padding:4px;background:var(--bg)}
+.switch label{padding:10px;display:flex;flex:1;justify-content:center;cursor:pointer;align-items:center}
+.switch input{accent-color:var(--lamp);margin:0}
+.switch label:has(:checked){background:var(--raise);box-shadow:0 1px 3px #0002}
+#error,#feedback{margin:0;font-weight:600;overflow-wrap:anywhere}
+#error{border-left:3px solid var(--signal);padding-left:12px}
+.access .hint,#panel .hint{font-size:14px;margin:0}
+#panel{border-block:1px solid var(--rule);margin-top:25px}
+#panel summary{padding:16px 0;cursor:pointer;font-weight:700}
+#panel summary::marker,#people small.lit{color:var(--lamp)}
+#panel h3{margin:0}
+.tools{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:28px;padding-block:12px 22px}
+#history,#people{list-style:none;padding:0;max-height:360px;overflow:auto;margin:12px 0 18px}
+#people li,#history li{border-top:1px solid var(--rule);padding:12px 0;overflow-wrap:anywhere}
+#people small{display:block;margin-top:4px}
+#history li{display:grid;gap:10px;grid-template-columns:155px 1fr 2fr;font-size:14px}
+.library-nav{margin-bottom:18px}
+@media(max-width:740px){
+  .tools,#history li{grid-template-columns:minmax(0,1fr)}
+  #history li{gap:4px}
+  .userbar{width:100%;justify-content:space-between}
+  .take-actions{flex-wrap:wrap}
+  .access{min-width:0;grid-template-columns:minmax(0,1fr)}
+}
+

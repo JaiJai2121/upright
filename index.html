@@ -15,9 +15,29 @@
   <header class="top">
     <h1 class="brand cond"><span class="mark" aria-hidden="true"></span>Upright</h1>
     <p id="slots" class="slots" aria-live="polite">Not recording</p>
+    <div class="userbar"><span id="who"></span><button id="logout" class="btn btn-small">Sign out</button></div>
   </header>
 
   <main>
+    <details id="panel" hidden>
+      <summary>Owner controls <span id="liveCount"></span></summary>
+      <div class="tools">
+        <div>
+          <div class="line"><h3>Sessions</h3><button class="btn btn-small" id="kickAll">Kick all guests</button></div>
+          <ul id="people"></ul>
+          <p class="hint">Guest names are self-selected. Online means seen in the last 15 seconds. Kicked guests can sign back in with the current password.</p>
+        </div>
+        <form class="access" id="rotate" method="post">
+          <h3>Guest password</h3>
+          <label>New password<input type="password" name="nextPass" minlength="15" maxlength="256" autocomplete="new-password" required></label>
+          <label>Confirm password<input type="password" name="repeatPass" minlength="15" maxlength="256" autocomplete="new-password" required></label>
+          <button class="btn">Change and sign out guests</button>
+          <p class="hint">Use at least 15 characters. This replaces the initial guest password on this disk.</p>
+        </form>
+      </div>
+      <p id="feedback" role="status"></p>
+      <details><summary>Recent activity</summary><ol id="history"></ol></details>
+    </details>
     <form id="rec-form" class="cmd" autocomplete="off">
       <label class="cmd-field">
         <span class="at cond" aria-hidden="true">@</span>
@@ -49,6 +69,10 @@
 
     <section aria-labelledby="h-lib">
       <h2 id="h-lib" class="cond">Recordings</h2>
+      <div class="line library-nav">
+        <span id="storage"></span>
+        <button id="archiveTab" class="btn btn-small" hidden>View archive</button>
+      </div>
       <ul id="library" class="library"></ul>
     </section>
   </main>

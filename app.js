@@ -44,6 +44,12 @@
     } catch {
       throw new Error("Can't reach the app. Check that it's still running.");
     }
+    if (res.status === 401) {
+      document.body.hidden = true;
+      document.querySelector("video")?.pause();
+      location.replace("/login");
+      throw new Error("Session ended.");
+    }
     let data = null;
     try { data = await res.json(); } catch { /* not JSON */ }
     if (!res.ok) throw new Error((data && data.error) || `The app returned an error (${res.status}).`);
@@ -232,6 +238,14 @@
     poll.running = true;
     try {
       const s = await api("/api/status");
+      if (poll.identity && poll.identity !== s.who) { location.reload(); return; }
+      poll.identity = s.who;
+      ui.owner = s.owner;
+      $("#who").textContent = s.who;
+      $("#panel").hidden = $("#archiveTab").hidden = !s.owner;
+      if (poll.version !== s.version || poll.boot !== s.boot) {
+        if (await refreshLibrary()) poll.version = s.version;
+      }
       if (poll.offline) { poll.offline = false; $("#offline").hidden = true; refreshLibrary(); }
       const newest = s.events.reduce((m, e) => Math.max(m, e.id), 0);
       if (poll.boot !== s.boot) { poll.boot = s.boot; poll.lastEvent = newest; } // don't replay old events
@@ -257,13 +271,19 @@
 
   // ---------- library ----------
   async function refreshLibrary() {
-    let items;
-    try { items = (await api("/api/library")).items; } catch { return; }
+    let result;
+    try { result = await api("/api/library"); } catch { return false; }
+    const items = result.items.filter(it => !!it.archived === !!ui.archive);
+    $("#h-lib").textContent = ui.archive ? "Private archive" : "Recordings";
+    $("#archiveTab").textContent = ui.archive ? "Back to recordings" :
+      "View archive (" + result.items.filter(it => it.archived).length + ")";
+    $("#storage").textContent = items.length + (items.length === 1 ? " file" : " files") +
+      (ui.owner ? " · " + bytes(result.free) + " free on disk" : "");
     const list = $("#library");
     list.replaceChildren();
     if (!items.length) {
-      list.append(el("li", { class: "empty", text: "Finished recordings show up here." }));
-      return;
+      list.append(el("li", { class: "empty", text: ui.archive ? "Archived videos stay on disk until restored." : "Finished recordings show up here." }));
+      return true;
     }
     for (const it of items) {
       const url = `/files/${encodeURIComponent(it.username)}/${encodeURIComponent(it.name)}`;
@@ -276,17 +296,18 @@
       const actions = el("div", { class: "take-actions" },
         it.playable ? el("button", { type: "button", class: "btn btn-small", text: "Play", onclick: () => play(url, `@${it.username}`) }) : null,
         el("a", { class: "btn btn-small", href: `${url}?download=1`, download: it.name, text: "Download" }),
-        el("button", {
-          type: "button", class: "btn btn-small", text: "Delete",
+        ui.owner ? el("button", {
+          type: "button", class: "btn btn-small", text: it.archived ? "Restore" : "Archive",
           onclick: async () => {
-            if (!confirm(`Delete this recording of @${it.username}? This can't be undone.`)) return;
+            if (!confirm(it.archived ? "Make this recording visible to guests again?" :
+              "Hide this recording from guests? The video stays on disk.")) return;
             try {
-              await api(`/api/library/${encodeURIComponent(it.username)}/${encodeURIComponent(it.name)}`, { method: "DELETE" });
-              notify("Deleted.");
-            } catch (err) { notify(err.message, "error"); }
-            refreshLibrary();
-          },
-        }));
+              await api("/api/owner/archive/" + encodeURIComponent(it.username) + "/" + encodeURIComponent(it.name),
+                { method:"POST", body:{archive:!it.archived} });
+              await refreshLibrary();
+            } catch(err) { notify(err.message,"error"); }
+          }
+        }) : null);
 
       list.append(el("li", { class: "take" },
         el("div", { class: "thumb" }, it.thumb ? el("img", { src: url.replace(/\.[^./]+$/, ".jpg"), alt: "", loading: "lazy" }) : null),
@@ -296,6 +317,7 @@
           meta),
         actions));
     }
+    return true;
   }
 
   // ---------- player ----------
@@ -315,6 +337,58 @@
     video.load();
   });
 
-  refreshStatus(true);
-  refreshLibrary();
+  $("#logout").onclick = async () => {
+    try { await api("/api/logout", {method:"POST"}); location.replace("/login"); }
+    catch(err) { notify(err.message,"error"); }
+  };
+  window.addEventListener("pageshow", e => { if (e.persisted) location.reload(); });
+  $("#archiveTab").onclick = () => { ui.archive = !ui.archive; refreshLibrary(); };
+  const feedback = text => $("#feedback").textContent = text;
+  let lastPeople, lastHistory;
+  async function panel() {
+    if (!ui.owner || document.hidden) return;
+    try {
+      const {users,history} = await api("/api/owner");
+      $("#liveCount").textContent = users.filter(u=>u.online).length + " online";
+      const key = JSON.stringify(users.map(u=>[u.id,u.online,Math.floor(u.seen/60)]));
+      if (key !== lastPeople) {
+        lastPeople = key;
+        $("#people").replaceChildren(...users.map(u=>el("li", {class:"line"},
+          el("div",{}, el("strong",{text:u.label + (u.me ? " (you)" : "")}),
+            el("small",{class:u.online ? "lit" : "",text:(u.online ? "Online" : "Last seen " + when(u.seen)) +
+              " · Joined " + when(u.start)})),
+          u.me ? null : el("button",{type:"button",class:"btn btn-small",text:"Kick",onclick:()=>kick(u.id,u.label)}))));
+      }
+      if (history[0]?.[0] !== lastHistory) {
+        lastHistory = history[0]?.[0];
+        $("#history").replaceChildren(...history.map(([at,who,action])=>el("li",{},
+          el("time",{text:when(at)}),el("strong",{text:who}),el("span",{text:action}))));
+      }
+    } catch(err) { feedback(err.message); }
+  }
+  async function kick(id, label) {
+    if (!confirm("Sign out " + label + "?")) return;
+    try {
+      const r = await api("/api/owner/kick",{method:"POST",body:{id}});
+      feedback("Sessions signed out: " + r.count);
+      await panel();
+    } catch(err) { feedback(err.message); }
+  }
+  $("#kickAll").onclick = () => kick("guests","all guests");
+  $("#rotate").onsubmit = async e => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const password = form.elements.nextPass.value;
+    if (password !== form.elements.repeatPass.value) return feedback("Passwords do not match.");
+    if (!confirm("Change the guest password and sign out every guest?")) return;
+    try {
+      await api("/api/owner/password",{method:"POST",body:{password}});
+      form.reset();
+      feedback("Guest password changed. All guests signed out.");
+      await panel();
+    } catch(err) { feedback(err.message); }
+  };
+  $("#panel").ontoggle = () => { if ($("#panel").open) panel(); };
+  setInterval(() => { if ($("#panel").open) panel(); }, 4000);
+  refreshStatus(true).then(panel);
 })();

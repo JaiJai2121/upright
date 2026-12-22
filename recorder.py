@@ -39,6 +39,8 @@ class Recording:
         self.raw_path = self.dir / f"{username}_{stamp}.mkv"
         self.final_path = self.raw_path.with_suffix(".mp4")
 
+        if any(self.raw_path.with_suffix(ext).exists() for ext in (".mkv", ".mp4", ".jpg", ".json")):
+            raise RecorderError("Recording name already exists. Try again in a second.")
         self.started_at = time.monotonic()
         self.ended_at: float | None = None
         self.tail: collections.deque[str] = collections.deque(maxlen=20)
