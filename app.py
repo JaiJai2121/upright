@@ -30,6 +30,7 @@ try:
     from starlette.responses import FileResponse, JSONResponse, Response
     from starlette.routing import Route
 
+    import autolive
     import recorder
     import tiktok
 except ImportError as e:
@@ -77,6 +78,7 @@ class Session:
     info: tiktok.LiveInfo
     choice: tiktok.Choice
     actor: str = "System"
+    automatic: bool = False
     stopping: bool = False
     task: asyncio.Task | None = None
     stop_task: asyncio.Task | None = None
@@ -147,6 +149,7 @@ def session_json(s: Session) -> dict:
         "viewers": s.info.viewers,
         "seconds": int(r.duration),
         "stopping": s.stopping,
+        "automatic": s.automatic,
         "preview": bool(r.preview_path and r.preview_path.exists()),
         "layout": {"cropped": c.crop, "width": c.stream.width, "height": c.stream.height, "format": c.stream.kind},
         "watch_url": f"https://www.tiktok.com/@{r.username}/live",
@@ -201,6 +204,10 @@ async def finish(key: str, s: Session) -> None:
     access.log(s.actor, "Saved " + path.name if path else "No usable video for @" + rec.username)
     access.version += 1
     active.pop(key, None)
+    try:
+        auto.finished(key, s, path is not None)
+    except Exception:
+        log.exception("Auto Live could not update @%s after recording", key)
     if rec.preview_path:
         rec.preview_path.unlink(missing_ok=True)
 
@@ -299,6 +306,7 @@ async def api_status(request: Request) -> Response:
         "who": request.state.user["label"],
         "owner": request.state.user["owner"],
         "limit": MAX_CONCURRENT,
+        "auto": auto.snapshot(),
         "active": [session_json(s) for s in active.values()],
         "events": list(events),
     })
@@ -344,6 +352,51 @@ async def api_check(request: Request) -> Response:
     })
 
 
+async def launch(name, info, choice, actor, automatic=False):
+    """The caller reserves a slot in starting before entering this function."""
+    key = name.lower()
+    rec = recorder.Recording(
+        name, choice.stream, choice.crop, RECORD_DIR, MAX_RECORD_SECONDS,
+        preview_path=PREVIEW_DIR / f"{key}.jpg",
+    )
+    await rec.start()
+    sess = Session(rec, info, choice, actor=actor, automatic=automatic)
+    active[key] = sess
+    sess.task = asyncio.create_task(finish(key, sess))
+    access.log(actor, "Started @" + name)
+    return sess
+
+
+def stop_session(sess):
+    if not sess.stopping:
+        sess.stopping = True
+        sess.stop_task = asyncio.create_task(sess.rec.stop())
+
+
+auto = autolive.AutoLive(access, active, starting, MAX_CONCURRENT, RECORD_DIR, launch, stop_session)
+
+
+async def api_watch(request: Request) -> Response:
+    guard(request)
+    data = await read_json(request)
+    if not isinstance(data.get("username"), str):
+        raise ApiError(422, "Enter a TikTok username.")
+    name = clean_name(data).lower()
+    if not access.valid(request):
+        raise ApiError(401, "Sign in again.")
+    user = request.state.user
+    try:
+        if request.url.path == "/api/watch":
+            added = auto.add(name, user["label"])
+            return JSONResponse({"username": name, "added": added, "paused": auto.items[name].paused})
+        if not user["owner"]:
+            raise ApiError(403, "Owner access required.")
+        auto.change(name, data.get("action"), user["label"])
+        return JSONResponse({"ok": True})
+    except ValueError as exc:
+        raise ApiError(409, str(exc))
+
+
 async def api_rec(request: Request) -> Response:
     guard(request)
     name = clean_name(await read_json(request))
@@ -360,11 +413,7 @@ async def api_rec(request: Request) -> Response:
         choice = tiktok.choose(info.streams, LANDSCAPE_FALLBACK)
         if not access.valid(request):
             raise ApiError(401, "Sign in again.")
-        rec = recorder.Recording(
-            name, choice.stream, choice.crop, RECORD_DIR, MAX_RECORD_SECONDS,
-            preview_path=PREVIEW_DIR / f"{key}.jpg",
-        )
-        await rec.start()
+        sess = await launch(name, info, choice, actor)
     except ApiError:
         raise
     except tiktok.NotLive as e:
@@ -379,10 +428,6 @@ async def api_rec(request: Request) -> Response:
     finally:
         starting.discard(key)
 
-    sess = Session(rec, info, choice, actor=actor)
-    access.log(actor, "Started @" + name)
-    active[key] = sess
-    sess.task = asyncio.create_task(finish(key, sess))
     return JSONResponse(session_json(sess), status_code=201)
 
 
@@ -391,10 +436,12 @@ async def api_stop(request: Request) -> Response:
     sess = active.get(request.path_params["username"].lower())
     if sess is None:
         raise ApiError(404, "That recording already finished.")
+    if sess.automatic and not request.state.user["owner"]:
+        raise ApiError(403, "Only the owner can stop Auto Live recordings.")
     if not sess.stopping:
+        auto.skip(sess.rec.username.lower(), sess.info.room_id)
         access.log(request.state.user["label"], "Stopped @" + sess.rec.username)
-        sess.stopping = True
-        sess.stop_task = asyncio.create_task(sess.rec.stop())
+        stop_session(sess)
     return JSONResponse({"ok": True}, status_code=202)
 
 
@@ -467,7 +514,9 @@ async def file_get(request: Request) -> Response:
 @asynccontextmanager
 async def lifespan(app: Starlette):
     access.open()
+    auto.open()
     yield
+    await auto.close()
     # Ctrl+C: let ffmpeg finish each file properly so nothing is lost.
     sessions = list(active.values())
     await asyncio.gather(*(s.rec.stop() for s in sessions), return_exceptions=True)
@@ -492,6 +541,8 @@ def build_app():
             Route("/", index),
             Route("/api/status", api_status),
             Route("/api/check", api_check, methods=["POST"]),
+            Route("/api/watch", api_watch, methods=["POST"]),
+            Route("/api/owner/watch", api_watch, methods=["POST"]),
             Route("/api/rec", api_rec, methods=["POST"]),
             Route("/api/stop/{username}", api_stop, methods=["POST"]),
             Route("/api/preview/{username}", api_preview),

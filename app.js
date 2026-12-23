@@ -72,7 +72,7 @@
     if (ui.busy) return;
     ui.busy = true;
     const label = button.textContent;
-    const all = document.querySelectorAll("#rec-form .btn, #check-result .btn");
+    const all = document.querySelectorAll("#rec-form .btn");
     all.forEach((b) => (b.disabled = true));
     button.textContent = busyText;
     try {
@@ -89,66 +89,70 @@
   async function record(name) {
     const s = await api("/api/rec", { method: "POST", body: { username: name } });
     $("#username").value = "";
-    $("#check-result").replaceChildren();
     notify(`Recording @${s.username}.`);
     await refreshStatus(true);
   }
 
-  async function check(name) {
-    const r = await api("/api/check", { method: "POST", body: { username: name } });
-    renderCheck(r);
+  async function watch(name) {
+    const r = await api("/api/watch", {method:"POST",body:{username:name}});
+    $("#username").value = "";
+    notify("@" + r.username + (r.paused ? " is paused by the owner." :
+      r.added ? " added to Auto Live." : " is already on Auto Live."));
+    await refreshStatus(true);
   }
 
-  function renderCheck(r) {
-    const box = $("#check-result");
-    box.replaceChildren();
-    if (!r.live) {
-      box.append(el("p", { class: "check-off", text: r.message }));
-      return;
-    }
-    const plan = r.plan;
-    let planText;
-    if (plan.mode === "vertical") planText = `Will record the ${plan.width}×${plan.height} vertical stream.`;
-    else if (plan.mode === "crop") planText = `No vertical stream found. Will crop the ${plan.width}×${plan.height} landscape picture to 9:16.`;
-    else planText = plan.message;
-
-    const layouts = r.layouts.map((l) =>
-      el("li", { class: l.vertical ? "is-vertical" : "", text: `${l.width}×${l.height} ${l.vertical ? "vertical" : "landscape"}` }));
-
-    const cover = r.cover
-      ? el("div", { class: "cover" }, el("img", { src: r.cover, alt: "", referrerpolicy: "no-referrer" }))
-      : null;
-
-    const actions = el("div", { class: "row" });
-    if (plan.mode !== "none") {
-      const go = el("button", { type: "button", class: "btn btn-rec", text: `Record @${r.username}` });
-      go.addEventListener("click", () => withBusy(go, "Finding the live…", () => record(r.username)));
-      actions.append(go);
-    }
-    actions.append(el("button", { type: "button", class: "linkish", text: "Dismiss", onclick: () => box.replaceChildren() }));
-
-    box.append(el("div", { class: "check" },
-      cover,
-      el("div", {},
-        el("h3", { class: "cond", text: `@${r.username} is live` }),
-        r.title ? el("p", { text: r.title }) : null,
-        r.viewers != null ? el("p", { class: "meta", text: `${r.viewers.toLocaleString()} watching` }) : null,
-        layouts.length ? el("ul", {}, layouts) : null,
-        el("p", { text: planText }),
-        actions)));
-  }
-
-  $("#rec-form").addEventListener("submit", (e) => {
+  $("#rec-form").addEventListener("submit", e => {
     e.preventDefault();
+    const name = $("#username").value.trim();
+    if (!name) return $("#username").focus();
+    withBusy($("#btn-watch"), "Adding…", () => watch(name));
+  });
+  $("#btn-rec").addEventListener("click", () => {
     const name = $("#username").value.trim();
     if (!name) return $("#username").focus();
     withBusy($("#btn-rec"), "Finding the live…", () => record(name));
   });
-  $("#btn-check").addEventListener("click", () => {
-    const name = $("#username").value.trim();
-    if (!name) return $("#username").focus();
-    withBusy($("#btn-check"), "Checking…", () => check(name));
-  });
+
+  async function manage(name, action) {
+    if (action === "remove" && !confirm("Remove @" + name +
+       " from Auto Live? Current and saved recordings are kept.")) return;
+    try {
+      await api("/api/owner/watch", {method:"POST",body:{username:name, action}});
+      await refreshStatus(true);
+    } catch(err) { notify(err.message, "error"); }
+  }
+
+  function renderWatches(data, limit) {
+    const key = JSON.stringify(data);
+    if (ui.watchKey === key) return;
+    const {rows, low, interval} = data;
+    $("#auto-count").textContent = rows.length + " / " + data.limit + " creators";
+    $("#auto-disk").hidden = !low;
+    $("#auto-help").textContent = "Checks about every " + interval + " seconds · Up to " +
+      limit + " recordings at once." + (ui.owner ?
+      " Pause and Remove affect future checks. Stop skips the rest of that live." :
+      " Only the owner can pause or remove watches.");
+    const list = $("#watchlist");
+    list.replaceChildren();
+    if (!rows.length) list.append(el("li",{class:"watch-empty",text:"Search a username to start your watchlist."}));
+    for (const r of rows) {
+      const controls = el("div",{class:"watch-actions"});
+      if (ui.owner) {
+        const action = r.paused ? "resume" : "pause";
+        controls.append(el("button",{class:"btn btn-small",type:"button",text:r.paused ? "Resume" : "Pause",
+          onclick:()=>manage(r.name,action)}),
+          el("button",{class:"btn btn-small",type:"button",text:"Remove",onclick:()=>manage(r.name,"remove")}));
+      }
+      const status = r.state === "Recording" ? "recording" : r.paused ? "paused" : "";
+      list.append(el("li",{class:"line watch-row"},
+        el("div",{class:"watch-info"},el("strong",{text:"@"+r.name}),
+           el("span",{class:"watch-state "+status,text:r.state}),
+           r.checked ? el("small",{text:"Last check " + when(r.checked)}) : null),controls));
+    }
+    ui.watchKey = key;
+  }
+
+  $("#username").disabled = false;
 
   // ---------- active recordings ----------
   const frames = new Map(); // lowercase username -> parts of that card
@@ -191,6 +195,7 @@
     f.viewers.hidden = s.viewers == null;
     f.stop.textContent = s.stopping ? "Stopping…" : "Stop";
     f.stop.disabled = s.stopping;
+    f.stop.hidden = s.automatic && !ui.owner;
     f.badge.classList.toggle("stopping", s.stopping);
     if (s.preview && !f.hasPreview) { f.hasPreview = true; loadPreview(f); }
   }
@@ -257,6 +262,7 @@
         if (ev.file) libraryChanged = true;
       }
       syncActive(s.active, s.limit);
+      renderWatches(s.auto, s.limit);
       if (libraryChanged) await refreshLibrary();
     } catch {
       poll.offline = true;
